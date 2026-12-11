@@ -4,6 +4,7 @@ using ModelContextProtocol.Server;
 using PaperlessMCP.Client;
 using PaperlessMCP.Models.Common;
 using PaperlessMCP.Models.Documents;
+using PaperlessMCP.Utils;
 using static PaperlessMCP.Utils.ParsingHelpers;
 
 namespace PaperlessMCP.Tools;
@@ -32,6 +33,7 @@ public static class DocumentTools
         [Description("Page number (default: 1)")] int page = 1,
         [Description("Page size (default: 25, capped by MAX_PAGE_SIZE)")] int pageSize = 25,
         [Description("Ordering field (e.g., 'created', '-created', 'title')")] string? ordering = null,
+        [Description("Filter by custom field values using the Paperless-ngx custom field query grammar: a JSON expression of the form [\"field name\", \"operator\", value] (e.g. [\"Invoice Number\", \"icontains\", \"INV-2024\"]) or a logical group [\"AND\"|\"OR\"|\"NOT\", [expr, ...]]. Operators include exact, in, isnull, exists, contains, icontains, istartswith, iendswith, gt, gte, lt, lte, range.")] string? customFieldQuery = null,
         [Description("Include document content in results (default: false). Use paperless_documents_get for full content.")] bool includeContent = false,
         [Description("Max content length per document when includeContent=true (default: 500). Use 0 for unlimited.")] int contentMaxLength = 500)
     {
@@ -58,7 +60,8 @@ public static class DocumentTools
             archiveSerialNumber: archiveSerialNumber,
             page: page,
             pageSize: effectivePageSize,
-            ordering: ordering
+            ordering: ordering,
+            customFieldQuery: customFieldQuery
         ).ConfigureAwait(false);
 
         if (!searchResult.IsSuccess)
@@ -135,10 +138,11 @@ public static class DocumentTools
     }
 
     [McpServerTool(Name = "paperless_documents_download")]
-    [Description("Get download URLs for a document's original file, preview, and thumbnail.")]
+    [Description("Get download URLs for a document's original file, preview, and thumbnail. Set returnBase64=true to also inline the file bytes as base64, but only for tiny files: request download URLs for larger files.")]
     public static async Task<string> Download(
         PaperlessClient client,
-        [Description("Document ID")] int id)
+        [Description("Document ID")] int id,
+        [Description("Also return the file content as base64. Allowed only for small files (default limit ~12 KB, configurable via MAX_INLINE_BASE64_BYTES). Leave false for larger files to get their download URLs.")] bool returnBase64 = false)
     {
         var document = await client.GetDocumentAsync(id).ConfigureAwait(false);
 
@@ -154,11 +158,248 @@ public static class DocumentTools
 
         var downloadInfo = client.GetDocumentDownloadInfo(id, document.Title, document.OriginalFileName);
 
-        var response = McpResponse<DocumentDownload>.Success(
-            downloadInfo,
+        if (!returnBase64)
+        {
+            var response = McpResponse<DocumentDownload>.Success(
+                downloadInfo,
+                new McpMeta { PaperlessBaseUrl = client.BaseUrl }
+            );
+            return JsonSerializer.Serialize(response);
+        }
+
+        var maxInlineBytes = client.MaxInlineBase64Bytes;
+
+        var (file, error) = await client.OpenDocumentFileAsync(id).ConfigureAwait(false);
+        if (error != null || file == null)
+        {
+            var errorResponse = McpErrorResponse.Create(
+                ErrorCodes.UpstreamError,
+                $"Failed to download file for document {id}: {error ?? "empty response"}",
+                meta: new McpMeta { PaperlessBaseUrl = client.BaseUrl }
+            );
+            return JsonSerializer.Serialize(errorResponse);
+        }
+
+        await using (file)
+        {
+            // Read one byte past the cap instead of consulting Content-Length: an absent or wrong
+            // header must not be able to pull an unbounded body into memory just to reject it.
+            byte[] content;
+            bool exceeded;
+            try
+            {
+                (content, exceeded) = await file.ReadAtMostAsync(maxInlineBytes).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                // A body that fails or stalls mid-read is an upstream problem, not a crash: the
+                // caller gets an error like any other instead of an exception out of the tool.
+                var errorResponse = McpErrorResponse.Create(
+                    ErrorCodes.UpstreamError,
+                    $"Failed to read file for document {id}: {ex.Message}",
+                    meta: new McpMeta { PaperlessBaseUrl = client.BaseUrl }
+                );
+                return JsonSerializer.Serialize(errorResponse);
+            }
+            if (exceeded)
+            {
+                var size = file.ContentLength is { } length
+                    ? $"{length} bytes"
+                    : $"larger than {maxInlineBytes} bytes";
+                var errorResponse = McpErrorResponse.Create(
+                    ErrorCodes.Validation,
+                    $"File is {size}; too large to inline as base64 (limit {maxInlineBytes}). Request download URLs with returnBase64=false instead.",
+                    meta: new McpMeta { PaperlessBaseUrl = client.BaseUrl }
+                );
+                return JsonSerializer.Serialize(errorResponse);
+            }
+
+            var okResponse = McpResponse<object>.Success(
+                new
+                {
+                    id,
+                    downloadInfo.Title,
+                    downloadInfo.OriginalFileName,
+                    downloadInfo.DownloadUrl,
+                    downloadInfo.PreviewUrl,
+                    downloadInfo.ThumbnailUrl,
+                    mime_type = file.ContentType,
+                    size_bytes = content.Length,
+                    content_base64 = Convert.ToBase64String(content)
+                },
+                new McpMeta { PaperlessBaseUrl = client.BaseUrl }
+            );
+            return JsonSerializer.Serialize(okResponse);
+        }
+    }
+
+    [Description("Download a document's file server-side and write it into the shared outbox directory, returning its path, filename and MIME type. Lets another MCP server (e.g. Gmail) attach the file by path WITHOUT the bytes passing through the model context. Prefer this over base64 for anything but tiny files.")]
+    public static async Task<string> ExportToOutbox(
+        PaperlessClient client,
+        [Description("Document ID")] int id,
+        [Description("Override the output filename (optional). By default, the served filename is used, falling back to the archived/original document filename, with the document ID inserted for uniqueness. Only the base file name is used; any directory part is ignored.")] string? filename = null,
+        [Description("Export the original uploaded file instead of the archived PDF (optional, default false)")] bool original = false)
+    {
+        var document = await client.GetDocumentAsync(id).ConfigureAwait(false);
+
+        if (document == null)
+        {
+            var errorResponse = McpErrorResponse.Create(
+                ErrorCodes.NotFound,
+                $"Document with ID {id} not found",
+                meta: new McpMeta { PaperlessBaseUrl = client.BaseUrl }
+            );
+            return JsonSerializer.Serialize(errorResponse);
+        }
+
+        var (file, error) = await client.OpenDocumentFileAsync(id, original).ConfigureAwait(false);
+        if (error != null || file == null)
+        {
+            var errorResponse = McpErrorResponse.Create(
+                ErrorCodes.UpstreamError,
+                $"Failed to download file for document {id}: {error ?? "empty response"}",
+                meta: new McpMeta { PaperlessBaseUrl = client.BaseUrl }
+            );
+            return JsonSerializer.Serialize(errorResponse);
+        }
+
+        string safeName;
+        string fullPath;
+        string? mimeType;
+        long written;
+
+        await using (file)
+        {
+            mimeType = file.ContentType;
+
+            // Name the bytes actually being served. The name the server reports wins; failing
+            // that the archived file name, because with original=false Paperless serves the
+            // archived PDF and naming that after a .jpg or .docx original mislabels it. Only
+            // original=true may fall back to the original file name.
+            var derived = original
+                ? document.OriginalFileName
+                : document.ArchivedFileName ?? AsArchivedName(document.OriginalFileName);
+
+            var rawName = !string.IsNullOrWhiteSpace(filename) ? filename
+                : !string.IsNullOrWhiteSpace(file.SuggestedFileName) ? file.SuggestedFileName
+                : !string.IsNullOrWhiteSpace(derived) ? derived
+                : DefaultExportFileName;
+
+            // Path.GetFileName strips any directory part, so a caller-supplied
+            // "../../etc/passwd" collapses to "passwd" and the write stays inside the outbox.
+            safeName = Path.GetFileName(rawName!.Trim());
+            if (string.IsNullOrWhiteSpace(safeName))
+            {
+                safeName = DefaultExportFileName;
+            }
+
+            // Derived names carry the document id: two documents whose file is called invoice.pdf
+            // must not land on the same path, where the second export would replace the first and
+            // an earlier result would silently start pointing at the wrong document. An explicit
+            // filename is the caller's own choice and is left alone.
+            if (string.IsNullOrWhiteSpace(filename))
+            {
+                safeName = WithDocumentId(safeName, id);
+            }
+
+            var outboxDir = Path.GetFullPath(client.OutboxDirectory);
+            fullPath = Path.Combine(outboxDir, safeName);
+            var tempPath = Path.Combine(outboxDir, $".{safeName}.{Guid.NewGuid():N}.part");
+
+            try
+            {
+                Directory.CreateDirectory(outboxDir);
+
+                // Stream into a fresh temporary file, then rename it over the destination.
+                // FileMode.CreateNew never opens an existing path, so a symlink planted in the
+                // shared outbox by another writer cannot be followed, and the rename replaces the
+                // link itself rather than truncating whatever it pointed at. It also means a
+                // reader on the other side of the volume sees the file whole or not at all.
+                var options = new FileStreamOptions
+                {
+                    Mode = FileMode.CreateNew,
+                    Access = FileAccess.Write,
+                    Share = FileShare.None,
+                    Options = FileOptions.Asynchronous
+                };
+                await using (var destination = new FileStream(tempPath, options))
+                {
+                    written = await file.CopyToAsync(destination).ConfigureAwait(false);
+                }
+
+                File.Move(tempPath, fullPath, overwrite: true);
+            }
+            catch (Exception ex)
+            {
+                TryDeleteTempFile(tempPath);
+                var errorResponse = McpErrorResponse.Create(
+                    ErrorCodes.UpstreamError,
+                    $"Failed to write document {id} to outbox: {ex.Message}",
+                    meta: new McpMeta { PaperlessBaseUrl = client.BaseUrl }
+                );
+                return JsonSerializer.Serialize(errorResponse);
+            }
+        }
+
+        var okResponse = McpResponse<object>.Success(
+            new
+            {
+                id,
+                path = fullPath,
+                filename = safeName,
+                mime_type = mimeType,
+                size_bytes = written
+            },
             new McpMeta { PaperlessBaseUrl = client.BaseUrl }
         );
-        return JsonSerializer.Serialize(response);
+        return JsonSerializer.Serialize(okResponse);
+    }
+
+    /// <summary>Name used for an export when nothing better is known.</summary>
+    private const string DefaultExportFileName = "document.pdf";
+
+    /// <summary>
+    /// Restates an original file name with the archived version's extension. Paperless archives
+    /// to PDF, so a scan uploaded as page.jpg comes back as a PDF when the archived version is
+    /// requested, and keeping .jpg would label the export with a type it does not have.
+    /// </summary>
+    private static string? AsArchivedName(string? originalFileName)
+    {
+        if (string.IsNullOrWhiteSpace(originalFileName))
+        {
+            return null;
+        }
+
+        var name = Path.GetFileName(originalFileName.Trim());
+        return string.IsNullOrWhiteSpace(name) ? null : Path.ChangeExtension(name, ".pdf");
+    }
+
+    /// <summary>
+    /// Inserts the document id before the extension so derived names are unique per document.
+    /// </summary>
+    private static string WithDocumentId(string fileName, int id)
+    {
+        var extension = Path.GetExtension(fileName);
+        var stem = fileName[..^extension.Length];
+
+        // A dotfile has no stem by .NET's reckoning (Path.GetExtension(".bashrc") is the whole
+        // name), so append instead of producing "_12.bashrc".
+        return string.IsNullOrEmpty(stem) ? $"{fileName}_{id}" : $"{stem}_{id}{extension}";
+    }
+
+    private static void TryDeleteTempFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch
+        {
+            // Best effort: the export has already failed and the caller is being told so.
+        }
     }
 
     [McpServerTool(Name = "paperless_documents_preview")]
@@ -229,6 +470,27 @@ public static class DocumentTools
         [Description("Archive serial number (optional)")] int? archiveSerialNumber = null,
         [Description("Created date (YYYY-MM-DD, optional)")] string? created = null)
     {
+        // Reject over-long titles before uploading: Paperless truncates them silently
+        // on this path and still reports success. Validate the *effective* title: when
+        // title is null or empty, PaperlessClient omits it from the request and Paperless
+        // derives the title from the uploaded file's stem, which is truncated just the
+        // same. The stem must be computed with pathlib semantics, not
+        // Path.GetFileNameWithoutExtension — see TitleValidation.GetFallbackTitle.
+        // fileName is what PaperlessClient puts in the multipart part, so Paperless sees
+        // exactly this string.
+        var effectiveTitle = string.IsNullOrEmpty(title)
+            ? TitleValidation.GetFallbackTitle(fileName)
+            : title;
+        if (!TitleValidation.IsValid(effectiveTitle, out var titleError))
+        {
+            var errorResponse = McpErrorResponse.Create(
+                ErrorCodes.Validation,
+                titleError!,
+                meta: new McpMeta { PaperlessBaseUrl = client.BaseUrl }
+            );
+            return JsonSerializer.Serialize(errorResponse);
+        }
+
         byte[] fileBytes;
         try
         {
@@ -315,10 +577,30 @@ public static class DocumentTools
             return JsonSerializer.Serialize(errorResponse);
         }
 
+        // Validate the *effective* title: when no title is supplied (null or empty — an
+        // empty title would be omitted from the request and Paperless would fall back to
+        // the stem server-side anyway) we derive one from the file name, and that derived
+        // title is just as vulnerable to silent truncation.
+        // PaperlessClient uploads this file as Path.GetFileName(filePath), so that base
+        // name is what Paperless applies its own stem rules to; strip the directory the
+        // same way here and let GetFallbackTitle handle the extension pathlib-style.
+        var effectiveTitle = string.IsNullOrEmpty(title)
+            ? TitleValidation.GetFallbackTitle(Path.GetFileName(filePath))
+            : title;
+        if (!TitleValidation.IsValid(effectiveTitle, out var titleError))
+        {
+            var errorResponse = McpErrorResponse.Create(
+                ErrorCodes.Validation,
+                titleError!,
+                meta: new McpMeta { PaperlessBaseUrl = client.BaseUrl }
+            );
+            return JsonSerializer.Serialize(errorResponse);
+        }
+
         var fileInfo = new FileInfo(filePath);
         var metadata = new DocumentUploadRequest
         {
-            Title = title ?? Path.GetFileNameWithoutExtension(filePath),
+            Title = effectiveTitle,
             Correspondent = correspondent,
             DocumentType = documentType,
             StoragePath = storagePath,
@@ -369,6 +651,9 @@ public static class DocumentTools
             JsonSerializer.Serialize(McpErrorResponse.Create(
                 ErrorCodes.Validation, message, details,
                 new McpMeta { PaperlessBaseUrl = client.BaseUrl }));
+
+        if (!TitleValidation.IsValid(title, out var titleError))
+            return ValidationError(titleError!);
 
         // Resolve name-based document type / correspondent up front; any failure aborts before writing.
         int? resolvedDocumentType = null;
