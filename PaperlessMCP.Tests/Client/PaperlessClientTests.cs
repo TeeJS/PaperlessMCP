@@ -1,4 +1,5 @@
 using System.Net;
+using System.Web;
 using FluentAssertions;
 using PaperlessMCP.Client;
 using PaperlessMCP.Models.Correspondents;
@@ -97,6 +98,40 @@ public class PaperlessClientTests : IDisposable
 
         // Assert
         result.Should().NotBeNull();
+        result.Count.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task SearchDocumentsAsync_WithCustomFieldQuery_SendsCustomFieldQueryParam()
+    {
+        // Arrange
+        _factory.MockHandler
+            .When(HttpMethod.Get, "https://paperless.example.com/api/documents/*")
+            .With(request => HttpUtility.ParseQueryString(request.RequestUri!.Query)["custom_field_query"]
+                == """["Invoice Number","icontains","INV-2024"]""")
+            .Respond("application/json", TestFixtures.Documents.CreateSearchResultsJson(1));
+
+        // Act
+        var result = await _factory.Client.SearchDocumentsAsync(
+            customFieldQuery: """["Invoice Number","icontains","INV-2024"]""");
+
+        // Assert: an unmatched query string 404s, which surfaces as an empty result
+        result.Count.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task SearchDocumentsAsync_WithoutCustomFieldQuery_OmitsCustomFieldQueryParam()
+    {
+        // Arrange
+        _factory.MockHandler
+            .When(HttpMethod.Get, "https://paperless.example.com/api/documents/*")
+            .With(request => !request.RequestUri!.Query.Contains("custom_field_query"))
+            .Respond("application/json", TestFixtures.Documents.CreateSearchResultsJson(2));
+
+        // Act
+        var result = await _factory.Client.SearchDocumentsAsync(query: "test");
+
+        // Assert
         result.Count.Should().Be(2);
     }
 
@@ -689,6 +724,56 @@ public class PaperlessClientTests : IDisposable
         capturedBody.Should().Contain("\"title\":\"New Title\"");
         capturedBody.Should().Contain("\"correspondent\":7");
         capturedBody.Should().Contain("\"tags\":[1,2]");
+    }
+
+    [Fact]
+    public async Task UpdateDocumentAsync_WithClearFlags_SendsExplicitNullsOnTheWire()
+    {
+        // Arrange
+        string? capturedBody = null;
+        _factory.MockHandler
+            .When(HttpMethod.Patch, "https://paperless.example.com/api/documents/42/")
+            .With(req =>
+            {
+                capturedBody = req.Content?.ReadAsStringAsync().GetAwaiter().GetResult();
+                return true;
+            })
+            .Respond("application/json", "{\"id\":42}");
+
+        // Act
+        await _factory.Client.UpdateDocumentAsync(42, new DocumentUpdateRequest
+        {
+            ClearCorrespondent = true,
+            ClearDocumentType = true,
+            ClearStoragePath = true
+        });
+
+        // Assert: Paperless unassigns a field only when it receives an explicit null.
+        capturedBody.Should().NotBeNullOrEmpty();
+        capturedBody.Should().Contain("\"correspondent\":null");
+        capturedBody.Should().Contain("\"document_type\":null");
+        capturedBody.Should().Contain("\"storage_path\":null");
+    }
+
+    [Fact]
+    public async Task UpdateDocumentAsync_WithoutClearFlags_OmitsNullFields()
+    {
+        // Arrange
+        string? capturedBody = null;
+        _factory.MockHandler
+            .When(HttpMethod.Patch, "https://paperless.example.com/api/documents/42/")
+            .With(req =>
+            {
+                capturedBody = req.Content?.ReadAsStringAsync().GetAwaiter().GetResult();
+                return true;
+            })
+            .Respond("application/json", "{\"id\":42}");
+
+        // Act
+        await _factory.Client.UpdateDocumentAsync(42, new DocumentUpdateRequest { Title = "Only title" });
+
+        // Assert: untouched fields must stay out of the PATCH body.
+        capturedBody.Should().Be("{\"title\":\"Only title\"}");
     }
 
     [Fact]

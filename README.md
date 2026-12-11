@@ -78,6 +78,8 @@ All destructive operations require explicit confirmation. Bulk operations defaul
 
 2. **An MCP-compatible AI** (Claude Desktop, or anything speaking the protocol)
 
+PaperlessMCP requests Paperless API version 9. CI runs live API tests against Paperless-ngx 2.20.14 and 3.5.1, covering the version still used in our cluster and the current 3.x release.
+
 ### Option 1: Docker (Recommended)
 
 The fastest path from zero to talking to your documents.
@@ -235,7 +237,7 @@ Requires [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0).
 | `paperless_documents_update` | Update title, tags, correspondent, etc. |
 | `paperless_documents_delete` | Delete a document (requires confirmation) |
 | `paperless_documents_bulk_update` | Update multiple documents at once |
-| `paperless_documents_download` | Get download URL for original file |
+| `paperless_documents_download` | Get download, preview and thumbnail URLs; optionally inline tiny files as base64 |
 | `paperless_documents_preview` | Get preview URL |
 | `paperless_documents_thumbnail` | Get thumbnail URL |
 | `paperless_documents_reprocess` | Re-run OCR on a document |
@@ -336,6 +338,7 @@ Environment variables. That's it. No config files to manage.
 | `MCP_RELAX_ACCEPT_HEADER` | | `false` | Normalize `/mcp` POST `Accept` headers for clients that cannot send both Streamable HTTP media types |
 | `MAX_PAGE_SIZE` | | `100` | Upper bound for paginated Paperless-ngx requests made by this server |
 | `HTTP_TIMEOUT_SECONDS` | | `30` | Timeout for requests to Paperless-ngx. Raise it if large full-text searches time out |
+| `MAX_INLINE_BASE64_BYTES` | | `12288` | Upper bound (in bytes) on the file size `paperless_documents_download` will inline as base64 when `returnBase64=true`. Kept small by default because base64 inflates the payload by ~4/3 and it must fit the model's tool-output budget. For larger files, request a download URL instead |
 
 Aliases supported: `PAPERLESS_URL` and `PAPERLESS_TOKEN` also work if that's your style.
 

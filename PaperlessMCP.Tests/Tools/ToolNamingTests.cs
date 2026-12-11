@@ -50,4 +50,19 @@ public class ToolNamingTests
         dotNames.Should().BeEmpty(
             $"dots are not allowed in tool names, but found: {string.Join(", ", dotNames)}");
     }
+
+    [Fact]
+    public void DocumentUpdateSchema_UsesNamesForMetadataWrites()
+    {
+        var method = typeof(PaperlessMCP.Tools.DocumentTools).GetMethod(nameof(PaperlessMCP.Tools.DocumentTools.Update))!;
+        var schema = McpServerTool.Create(method, (object?)null).ProtocolTool.InputSchema;
+        var properties = schema.GetProperty("properties");
+
+        properties.TryGetProperty("documentTypeName", out _).Should().BeTrue();
+        properties.TryGetProperty("correspondentName", out _).Should().BeTrue();
+        properties.TryGetProperty("documentType", out _).Should().BeFalse();
+        properties.TryGetProperty("correspondent", out _).Should().BeFalse();
+        properties.TryGetProperty("storagePath", out _).Should().BeFalse();
+        properties.TryGetProperty("tags", out _).Should().BeFalse();
+    }
 }
